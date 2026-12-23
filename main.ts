@@ -11,7 +11,15 @@
 // is more than five points of equity away from target, which keeps turnover
 // (and therefore the 10bp fee, 5bp slippage and pool impact) low. Between
 // rebalances a holding that drops more than about 4% in four hours is cut
-// outright, and a portfolio drawdown brake caps gross exposure. Everything
+// outright, and a portfolio drawdown brake caps gross exposure. Two guards
+// sit on top of that skeleton. The no-trade band is sized per symbol from
+// its own recent hourly moves, so a jumpy memecoin is not rebalanced every
+// time noise shoves its weight around while a quiet large-cap still tracks
+// its target closely. And the crash exit is not limited to tilt names: any
+// held symbol that falls off a cliff in four hours is sold and then kept
+// out of both core and tilt for a while, because a single-name collapse
+// (a depeg, an exploit, a drained pool) is exactly the move a trend score
+// averaged over a day is slowest to forgive. Everything
 // is a pure function of the bars and account state received: no clock, no
 // randomness, no environment, so two runs emit identical orders.
 
@@ -68,7 +76,14 @@ const TILT_COUNT = 4; // symbols receiving the momentum tilt
 const CORE_SHARE = 0.5; // fraction of gross spread evenly over the universe
 const INCUMBENT_BONUS = 0.8; // score bonus for symbols already in the tilt
 const MIN_TILT_SCORE = -1.5; // below this a symbol is not worth tilting to
-const WEIGHT_BAND = 0.05; // ignore target gaps under 5% of equity
+const BAND_FLOOR = 0.05; // tightest no-trade band, for the calmest symbols
+const BAND_CEILING = 0.065; // widest band, so targets still mean something
+const BAND_BASE = 0.045; // band before the symbol's own jumpiness is added
+const BAND_PER_MOVE = 0.8; // band widening per unit of typical hourly move
+const SELL_BAND_SHAVE = 0.01; // sell band is this much tighter than buy band
+const SELL_BAND_FLOOR = 0.04; // but never so tight that drift alone churns
+const CRASH_4H = -0.075; // any holding down this much (log) in 4 bars exits
+const QUARANTINE_BARS = 16; // bars a crashed symbol stays out of the book
 const SINGLE_CAP = 0.235; // per-symbol target cap (harness cap is 25%)
 const SOL_PAIR_CAP = 0.3; // SOL + JITOSOL combined target cap
 const STOP_4H = -0.04; // cut a tilt holding down this much (log) in 4 bars
@@ -91,6 +106,8 @@ const latestCloseRaw = new Map<string, bigint>();
 const heldQty = new Map<string, bigint>();
 let tilt: string[] = [];
 let targets = new Map<string, number>();
+const bands = new Map<string, number>(); // per-symbol no-trade band
+const quarantineUntil = new Map<string, number>(); // symbol -> trade bar
 
 function nextId(): string {
   orderCounter += 1;
@@ -141,6 +158,27 @@ function trendScore(history: number[]): number {
   return blended / vol;
 }
 
+// How far a symbol's weight may drift above target before buying more is
+// worth the fee. The yardstick is the median absolute hourly move over the
+// last day: the median, not the mean, so one wild bar does not widen the
+// band for the next twenty-four. A symbol that routinely moves 1.5% an
+// hour earns a buy band near 5.7 points of equity; one that moves 0.4%
+// sits at the 5-point floor. The sell side deliberately does not inherit
+// that width (see ordersTowardTargets): drifting overweight in a name the
+// score has turned against is risk, not noise, and a wide band there just
+// means riding a slide longer to save one fee.
+function churnBand(history: number[]): number {
+  const moves: number[] = [];
+  for (let i = Math.max(1, history.length - 24); i < history.length; i += 1) {
+    const step = Math.abs(Math.log(history[i] / history[i - 1]));
+    if (Number.isFinite(step)) moves.push(step);
+  }
+  if (moves.length === 0) return BAND_FLOOR;
+  moves.sort((a, b) => a - b);
+  const typical = moves[Math.floor(moves.length / 2)];
+  return Math.min(BAND_CEILING, Math.max(BAND_FLOOR, BAND_BASE + BAND_PER_MOVE * typical));
+}
+
 function positionValueUnits(info: SymbolInfo): bigint {
   const qty = heldQty.get(info.symbol) ?? 0n;
   const close = latestCloseRaw.get(info.symbol);
@@ -171,11 +209,18 @@ function grossBucket(medianScore: number, breadth: number, drawdown: number): nu
   return gross;
 }
 
-function rescore(equity: number): void {
+function rescore(equity: number, tradeBar: number): void {
   const scores = new Map<string, number>();
   for (const info of symbols) {
-    scores.set(info.symbol, trendScore(closes.get(info.symbol) ?? []));
+    const history = closes.get(info.symbol) ?? [];
+    scores.set(info.symbol, trendScore(history));
+    bands.set(info.symbol, churnBand(history));
   }
+  const quarantined = new Set(
+    symbols
+      .map((info) => info.symbol)
+      .filter((symbol) => (quarantineUntil.get(symbol) ?? -1) > tradeBar),
+  );
   const sortedScores = [...scores.values()].sort((a, b) => a - b);
   const medianScore = sortedScores[Math.floor(sortedScores.length / 2)];
   const breadth = sortedScores.filter((s) => s > 0).length / Math.max(1, sortedScores.length);
@@ -190,17 +235,24 @@ function rescore(equity: number): void {
       if (adjustedB !== adjustedA) return adjustedB - adjustedA;
       return a < b ? -1 : 1;
     });
-  let picks = ranked.filter((s) => (scores.get(s) ?? 0) > MIN_TILT_SCORE).slice(0, TILT_COUNT);
+  let picks = ranked
+    .filter((s) => !quarantined.has(s) && (scores.get(s) ?? 0) > MIN_TILT_SCORE)
+    .slice(0, TILT_COUNT);
   if (picks.length === 0) {
-    picks = ranked.slice(0, 2);
+    picks = ranked.filter((s) => !quarantined.has(s)).slice(0, 2);
     gross = Math.min(gross, 0.12);
   }
   tilt = picks;
 
   targets = new Map<string, number>();
+  // A quarantined symbol's core slice stays in cash rather than being
+  // redistributed: the point of the quarantine is less exposure to a
+  // name that just collapsed, not more exposure to everything else.
   const coreEach = (gross * CORE_SHARE) / Math.max(1, symbols.length);
   const tiltEach = (gross * (1 - CORE_SHARE)) / picks.length;
-  for (const info of symbols) targets.set(info.symbol, coreEach);
+  for (const info of symbols) {
+    targets.set(info.symbol, quarantined.has(info.symbol) ? 0 : coreEach);
+  }
   for (const symbol of picks) {
     targets.set(symbol, Math.min(SINGLE_CAP, (targets.get(symbol) ?? 0) + tiltEach));
   }
@@ -222,7 +274,9 @@ function ordersTowardTargets(equity: number): OrderOut[] {
   for (const info of symbols) {
     const gap = (targets.get(info.symbol) ?? 0) - (weights.get(info.symbol) ?? 0);
     const qty = heldQty.get(info.symbol) ?? 0n;
-    if (gap < -WEIGHT_BAND && qty > 0n) {
+    const buyBand = bands.get(info.symbol) ?? BAND_FLOOR;
+    const sellBand = Math.max(SELL_BAND_FLOOR, buyBand - SELL_BAND_SHAVE);
+    if (gap < -sellBand && qty > 0n) {
       let sellQty: bigint;
       if ((targets.get(info.symbol) ?? 0) === 0) {
         sellQty = qty;
@@ -251,7 +305,7 @@ function ordersTowardTargets(equity: number): OrderOut[] {
   });
   for (const info of byGap) {
     const gap = (targets.get(info.symbol) ?? 0) - (weights.get(info.symbol) ?? 0);
-    if (gap <= WEIGHT_BAND) continue;
+    if (gap <= (bands.get(info.symbol) ?? BAND_FLOOR)) continue;
     const weightRoom = 0.25 * equity - Number(positionValueUnits(info));
     const spend = Math.min(gap * equity, cashLeft * 0.995, weightRoom);
     if (spend >= Number(minUnits)) {
@@ -281,7 +335,7 @@ function decide(seq: number): OrderOut[] {
   const orders: OrderOut[] = [];
 
   if (isRebalance) {
-    rescore(equity);
+    rescore(equity, tradeBar);
     orders.push(...ordersTowardTargets(equity));
   } else if (tradeBar > firstBar) {
     // Emergency exit: a tilt holding in free fall leaves before the next
@@ -299,6 +353,29 @@ function decide(seq: number): OrderOut[] {
         });
         targets.set(symbol, 0);
         tilt = tilt.filter((s) => s !== symbol);
+      }
+    }
+    // The core book needs its own cliff guard. A core-only name has no
+    // tilt stop, and at the next re-score its shrunken weight can sit
+    // inside the no-trade band of a fresh core target, so a collapse
+    // would simply be held. A fall this steep in four hours is treated
+    // as a broken name rather than a dip: sell it all and keep it out
+    // of the book until the quarantine lapses.
+    for (const info of symbols) {
+      if (tilt.includes(info.symbol)) continue;
+      const history = closes.get(info.symbol) ?? [];
+      const qty = heldQty.get(info.symbol) ?? 0n;
+      const alreadySelling = orders.some((order) => order.symbol === info.symbol);
+      if (!alreadySelling && history.length > 4 && qty > 0n && logReturn(history, 4) < CRASH_4H) {
+        orders.push({
+          side: 'sell',
+          client_id: nextId(),
+          symbol: info.symbol,
+          qty: qty.toString(),
+          max_slippage_bps: SELL_SLIPPAGE_BPS,
+        });
+        targets.set(info.symbol, 0);
+        quarantineUntil.set(info.symbol, tradeBar + QUARANTINE_BARS);
       }
     }
     if (orders.length === 0 && isTopUp) {
